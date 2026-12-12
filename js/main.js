@@ -48,7 +48,6 @@
   const baseBrightnessTweetDisplay = 0.5;
 
   const tweetTileIndexUrl = "data/czml/tweet-tiles/index.json";
-  const tweetSearchIndexUrl = "data/czml/tweet-tiles/search.json";
   const legacyTweetJsonUrl = "data/czml/tweets.json";
   const arReturnLocationKey = "tweetMappingArReturnLocation";
   const arReturnLocationTtlMs = 10 * 60 * 1000;
@@ -64,51 +63,47 @@
   const trackingCameraUpdateMinDistanceMeters = 25;
 
   const tweetTextById = new Map();
-  const renderedTweetById = new Map();
-  const loadedTileKeys = new Set();
-  const loadingTileKeys = new Set();
-  const tileTweetIds = new Map();
-  const tweetIconUrlByName = new Map();
+  const tweetTiles = [];
   const tweetIconImageByName = new Map();
   const tweetIconLoadPromiseByName = new Map();
-  const billboardPool = [];
-  const labelPool = [];
-
-  let tweetTileIndex = null;
-  let isInitialTilesLoaded = false;
-  let translucencyByDistance;
-  let labelPixelOffset;
-  let labelScaleByDistance;
-  let labelVerticalOrigin;
-  let labelSliceText;
+  const tweetLabelPages = [];
+  let labelSheetId = 0;
+  let tileZoom = 9;
+  let initialTilesReady = false;
+  let openingFinished = false;
   let tweetBillboards;
-  let tweetLabels;
-  let renderPumpFrame = null;
-  let renderPumpUntil = 0;
-
-  let visibleFilterIds = null;
-  let cullingEnabled = false;
-  let cullTimer = null;
-  let tileLoadTimer = null;
+  let tweetDataPromise;
+  let searchQuery = "";
+  let tweetsDirty = true;
+  let imageFramesLeft = 0;
+  let lastWidth = 0;
+  let lastHeight = 0;
   let locationTrackingEnabled = false;
   let locationWatchId = null;
   let lastTrackingCameraUpdateAt = 0;
   let lastTrackingCameraPosition = null;
-  let currentVisibleTileKeys = new Set();
   const isSmartphone = detectSmartphoneContext();
   const isArReturnNavigation = detectArReturnNavigation();
   const arReturnLocation = consumeArReturnLocation();
   const cullMarginPx = 32;
-  const tileLoadDebounceMs = 120;
   const tilePrefetchMargin = 1;
-  const scratchToObject = new Cesium.Cartesian3();
-  const scratchWindow = new Cesium.Cartesian2();
-  const projectToWindowCoordinates =
-    (typeof Cesium.SceneTransforms.wgs84ToWindowCoordinates === "function" &&
-      Cesium.SceneTransforms.wgs84ToWindowCoordinates.bind(Cesium.SceneTransforms)) ||
-    (typeof Cesium.SceneTransforms.worldToWindowCoordinates === "function" &&
-      Cesium.SceneTransforms.worldToWindowCoordinates.bind(Cesium.SceneTransforms)) ||
-    null;
+  const tweetMinHeight = 200;
+  const tweetMaxHeight = 700;
+  const viewProjection = new Cesium.Matrix4();
+  const lastViewProjection = new Cesium.Matrix4();
+  const translucencyByDistance = new Cesium.NearFarScalar(500.0, 1.0, 3000000, 0.0);
+  const labelPixelOffset = new Cesium.Cartesian2(18.0, 0);
+  const labelScaleByDistance = new Cesium.NearFarScalar(0.0, 1.4, 7500, 0.7);
+  const labelSliceText = isSmartphone ? 10 : 20;
+  const labelFontPx = 12;
+  const labelRowHeight = 16;
+  // Reserve the 1px atlas border to keep each texture within 1024px.
+  const sheetSize = 1022;
+  const labelScale = (11 * 96 / 72) / labelFontPx;
+  const batchSize = 320;
+  const maxIdleLabelPages = isSmartphone ? 2 : 4;
+  const textMeasure = document.createElement("canvas").getContext("2d");
+  textMeasure.font = labelFontPx + "px sans-serif";
 
   function getDevice() {
     const ua = navigator.userAgent;
@@ -146,22 +141,10 @@
     return false;
   }
 
-  function resizeWindow() {
-    $(cesiumContainerDiv).css("height", "100%");
-    $(cesiumContainerDiv).css("width", "100%");
-    $(blackOutDiv).css("height", "100%");
-    $(blackOutDiv).css("width", "100%");
-    setTimeout(loadCesium, 100);
-  }
-
-  (function screenAdjust() {
-    if (!isSmartphone) {
-      setTimeout(resizeWindow, 0);
-      return;
-    }
+  if (isSmartphone) {
     $(".titleImage").css("width", "100%");
-    setTimeout(resizeWindow, 1000);
-  })();
+  }
+  window.requestAnimationFrame(loadCesium);
 
   function applySmartphoneGoogle2DLayer() {
     if (!isSmartphone) {
@@ -220,6 +203,7 @@
       // Start photogrammetry loading as early as possible to reduce zoom-in lag.
       loadPhotogrammetry();
     }
+    tweetDataPromise = prepareTweetData();
     openingSequence(arReturnLocation);
   }
 
@@ -236,69 +220,34 @@
     viewer.scene.requestRender();
   }
 
-  function openingSequence(initialLocation) {
-    fadeInOut(blackOutDiv, 0);
-    fadeInOut(loadingDiv, 0);
+  function delay(ms) {
+    return new Promise((resolve) => window.setTimeout(resolve, ms));
+  }
 
-    if (initialLocation || isArReturnNavigation) {
+  async function openingSequence(initialLocation) {
+    const returning = initialLocation || isArReturnNavigation;
+    if (returning) {
       $(".titleScreen").remove();
       if (initialLocation) {
         setViewToCoordinates(initialLocation.lon, initialLocation.lat);
       }
+      startLocationTracking();
+    } else {
+      fadeInOut(blackOutDiv, 0);
+      fadeInOut(loadingDiv, 0);
+      await delay(2000);
+      $(".titleScreen").fadeOut(1000, function () {
+        $(this).remove();
+      });
+      changeViewPoint(0, 3);
+      await delay(3000);
+      changeViewPoint(1, 3);
+      await delay(3000);
       fadeInOut(blackOutDiv, 1);
       fadeInOut(loadingDiv, 1);
-      loadTweets();
-      viewer.scene.globe.show = isSmartphone;
-      startLocationTracking();
-      return;
     }
-
-    Promise.resolve()
-      .then(function () {
-        return new Promise(function (resolve) {
-          setTimeout(function () {
-            $(".titleScreen").fadeOut(1000);
-            setTimeout(function () {
-              $(".titleScreen").remove();
-            }, 1000);
-            changeViewPoint(0, 3);
-            resolve();
-          }, 2000);
-        });
-      })
-      .then(function () {
-        return new Promise(function (resolve) {
-          setTimeout(function () {
-            changeViewPoint(1, 3);
-            resolve();
-          }, 3000);
-        });
-      })
-      .then(function () {
-        return new Promise(function (resolve) {
-          setTimeout(function () {
-            fadeInOut(blackOutDiv, 1);
-            fadeInOut(loadingDiv, 1);
-            resolve();
-          }, 3000);
-        });
-      })
-      .then(function () {
-        return new Promise(function (resolve) {
-          setTimeout(function () {
-            loadTweets();
-            resolve();
-          }, 1000);
-        });
-      })
-      .then(function () {
-        return new Promise(function (resolve) {
-          setTimeout(function () {
-            viewer.scene.globe.show = isSmartphone;
-            resolve();
-          }, 500);
-        });
-      });
+    viewer.scene.globe.show = isSmartphone;
+    loadTweets();
   }
 
   function consumeArReturnLocation() {
@@ -421,83 +370,84 @@
     });
   }
 
-  function scheduleVisibilityUpdate() {
-    if (cullTimer !== null) {
-      return;
-    }
-    cullTimer = setTimeout(function () {
-      cullTimer = null;
-      updateVisibleTweets();
-    }, 50);
+  // The viewer is 3D-only. Test clip coordinates directly using one matrix for
+  // the whole frame, including the same screen margin as the original culling.
+  function onScreen(position, limitX, limitY) {
+    const m = viewProjection;
+    const { x, y, z } = position;
+    const w = m[3] * x + m[7] * y + m[11] * z + m[15];
+    return (
+      w > 0 &&
+      Math.abs(m[0] * x + m[4] * y + m[8] * z + m[12]) <= limitX * w &&
+      Math.abs(m[1] * x + m[5] * y + m[9] * z + m[13]) <= limitY * w &&
+      m[2] * x + m[6] * y + m[10] * z + m[14] >= 0
+    );
   }
 
   function updateVisibleTweets() {
-    if (!tweetBillboards || !tweetLabels || !viewer) {
-      return;
-    }
-
+    const camera = viewer.camera;
     const canvas = viewer.scene.canvas;
-    loadedTileKeys.forEach(function (tileKey) {
-      const tweetIds = tileTweetIds.get(tileKey);
-      const tileVisible = currentVisibleTileKeys.has(tileKey);
-      if (!tweetIds || tweetIds.length === 0) {
-        return;
-      }
-
-      for (let i = 0; i < tweetIds.length; i++) {
-        const rendered = renderedTweetById.get(tweetIds[i]);
-        if (!rendered) {
-          continue;
-        }
-        const billboard = rendered.billboard;
-        const label = rendered.label;
-
-        if (!tileVisible) {
-          billboard.show = false;
-          label.show = false;
-          continue;
-        }
-
-        if (visibleFilterIds && !visibleFilterIds.has(billboard.id)) {
-          billboard.show = false;
-          label.show = false;
-          continue;
-        }
-
-        const toObject = Cesium.Cartesian3.subtract(billboard.position, viewer.camera.positionWC, scratchToObject);
-        const isFront = Cesium.Cartesian3.dot(viewer.camera.directionWC, toObject) > 0;
-        if (!isFront) {
-          billboard.show = false;
-          label.show = false;
-          continue;
-        }
-
-        const windowPosition = projectToWindowCoordinates
-          ? projectToWindowCoordinates(viewer.scene, billboard.position, scratchWindow)
-          : null;
-        const isOnScreen =
-          !!windowPosition &&
-          windowPosition.x >= -cullMarginPx &&
-          windowPosition.x <= canvas.clientWidth + cullMarginPx &&
-          windowPosition.y >= -cullMarginPx &&
-          windowPosition.y <= canvas.clientHeight + cullMarginPx;
-
-        billboard.show = isOnScreen;
-        label.show = isOnScreen;
-      }
-    });
-
-    viewer.scene.requestRender();
-  }
-
-  function setupVisibilityCulling() {
-    if (cullingEnabled) {
+    const width = canvas.clientWidth;
+    const height = canvas.clientHeight;
+    if (!width || !height) {
       return;
     }
-    cullingEnabled = true;
-    viewer.camera.changed.addEventListener(scheduleVisibilityUpdate);
-    window.addEventListener("resize", scheduleVisibilityUpdate);
-    scheduleVisibilityUpdate();
+    Cesium.Matrix4.multiply(camera.frustum.projectionMatrix, camera.viewMatrix, viewProjection);
+    const viewChanged =
+      width !== lastWidth ||
+      height !== lastHeight ||
+      !Cesium.Matrix4.equals(viewProjection, lastViewProjection);
+    if (!viewChanged && !tweetsDirty) {
+      return;
+    }
+    if (viewChanged) {
+      lastWidth = width;
+      lastHeight = height;
+      Cesium.Matrix4.clone(viewProjection, lastViewProjection);
+      updateTileRange();
+    }
+    tweetsDirty = false;
+
+    const limitX = 1 + (2 * cullMarginPx) / width;
+    const limitY = 1 + (2 * cullMarginPx) / height;
+    const newTweets = [];
+    let waiting = false;
+    for (const page of tweetLabelPages) {
+      page.visible = false;
+    }
+    for (const tile of tweetTiles) {
+      if (!tile.tweets) {
+        waiting = waiting || (tile.visible && tile.loading);
+        continue;
+      }
+      if (!tile.visible && !tile.wasVisible) {
+        continue;
+      }
+      tile.wasVisible = tile.visible;
+      for (const tweet of tile.tweets) {
+        const visible = tile.visible && tweet.matches && onScreen(tweet.position, limitX, limitY);
+        if (!tweet.label) {
+          if (visible && newTweets.length < batchSize) {
+            newTweets.push(tweet);
+          } else if (visible) {
+            tweetsDirty = true;
+          }
+          continue;
+        }
+        if (tweet.billboard.show !== visible) {
+          tweet.billboard.show = visible;
+          tweet.label.show = visible;
+        }
+        if (visible) {
+          tweet.page.visible = true;
+        }
+      }
+    }
+    if (newTweets.length) {
+      addLabelSheet(newTweets);
+    }
+    updateLabelPages();
+    initialTilesReady = !waiting && !tweetsDirty;
   }
 
   function lonLatToTileXY(lon, lat, z) {
@@ -512,430 +462,320 @@
     };
   }
 
-  function buildVisibleTileKeySet(prefetchMargin) {
-    const tileKeys = new Set();
-    if (!tweetTileIndex) {
-      return tileKeys;
+  function updateTileRange() {
+    // Search results do not fade with distance.
+    const camera = viewer.camera;
+    const faded = !searchQuery && camera.positionCartographic.height > translucencyByDistance.far + tweetMaxHeight;
+    const rect = faded ? undefined : camera.computeViewRectangle(viewer.scene.globe.ellipsoid);
+    if (!rect) {
+      for (const tile of tweetTiles) {
+        tile.visible = false;
+      }
+      return;
     }
+    const nw = lonLatToTileXY(Cesium.Math.toDegrees(rect.west), Cesium.Math.toDegrees(rect.north), tileZoom);
+    const se = lonLatToTileXY(Cesium.Math.toDegrees(rect.east), Cesium.Math.toDegrees(rect.south), tileZoom);
+    const crossesDateLine = rect.west > rect.east;
 
-    const rectangle = viewer.camera.computeViewRectangle(viewer.scene.globe.ellipsoid);
-    if (!rectangle) {
-      return tileKeys;
-    }
-
-    const zoom = tweetTileIndex.zoom;
-    const westDeg = Cesium.Math.toDegrees(rectangle.west);
-    const eastDeg = Cesium.Math.toDegrees(rectangle.east);
-    const southDeg = Cesium.Math.toDegrees(rectangle.south);
-    const northDeg = Cesium.Math.toDegrees(rectangle.north);
-    const lonSegments = westDeg <= eastDeg ? [[westDeg, eastDeg]] : [[westDeg, 180.0], [-180.0, eastDeg]];
-
-    for (let i = 0; i < lonSegments.length; i++) {
-      const segment = lonSegments[i];
-      const min = lonLatToTileXY(segment[0], northDeg, zoom);
-      const max = lonLatToTileXY(segment[1], southDeg, zoom);
-      const margin = typeof prefetchMargin === "number" ? prefetchMargin : tilePrefetchMargin;
-      const minX = Math.min(min.x, max.x) - margin;
-      const maxX = Math.max(min.x, max.x) + margin;
-      const minY = Math.min(min.y, max.y) - margin;
-      const maxY = Math.max(min.y, max.y) + margin;
-      const tileCount = Math.pow(2, zoom);
-
-      for (let x = minX; x <= maxX; x++) {
-        for (let y = minY; y <= maxY; y++) {
-          if (x < 0 || y < 0 || y >= tileCount || x >= tileCount) {
-            continue;
-          }
-          const tileKey = zoom + "/" + x + "/" + y;
-          if (tweetTileIndex.tiles[tileKey]) {
-            tileKeys.add(tileKey);
-          }
-        }
+    // Only visit the non-empty tiles. The same pass also selects prefetch data.
+    for (const tile of tweetTiles) {
+      const dx = crossesDateLine
+        ? Math.min(nw.x - tile.x, tile.x - se.x)
+        : Math.max(nw.x - tile.x, tile.x - se.x);
+      const gap = Math.max(dx, nw.y - tile.y, tile.y - se.y);
+      tile.visible = gap <= 0;
+      if (gap <= tilePrefetchMargin && !tile.tweets && !tile.loading && !tile.failed) {
+        loadTile(tile);
+      }
+      if (gap > tilePrefetchMargin) {
+        tile.failed = false;
       }
     }
-
-    return tileKeys;
   }
 
-  function requestSceneRender() {
-    if (viewer && viewer.scene) {
+  function invalidateTweets() {
+    tweetsDirty = true;
+    viewer.scene.requestRender();
+  }
+
+  // Images enter the atlas after rendering. Keep requestRenderMode asleep
+  // once they are ready, and bound the work if a texture fails.
+  function requestImageFrames() {
+    imageFramesLeft = 6;
+    viewer.scene.requestRender();
+  }
+
+  function renderPendingImages() {
+    if (
+      imageFramesLeft &&
+      (!tweetBillboards.ready || tweetLabelPages.some((page) => page.visible && !page.labels.ready))
+    ) {
+      imageFramesLeft--;
       viewer.scene.requestRender();
-    }
-  }
-
-  function requestSceneRenderFor(durationMs) {
-    requestSceneRender();
-    if (typeof window.requestAnimationFrame !== "function") {
       return;
     }
-    renderPumpUntil = Math.max(renderPumpUntil, Date.now() + durationMs);
-    if (renderPumpFrame !== null) {
-      return;
+    imageFramesLeft = 0;
+    if (initialTilesReady && !openingFinished) {
+      openingFinished = true;
+      finishLoading();
     }
-
-    const pump = function () {
-      requestSceneRender();
-      if (Date.now() < renderPumpUntil) {
-        renderPumpFrame = window.requestAnimationFrame(pump);
-      } else {
-        renderPumpFrame = null;
-      }
-    };
-    renderPumpFrame = window.requestAnimationFrame(pump);
   }
 
-  function getTweetIconUrl(iconName) {
-    const fileName = iconName || "twitter.png";
-    let imageUrl = tweetIconUrlByName.get(fileName);
-    if (imageUrl) {
-      return imageUrl;
+  function loadTweetIcon(fileName) {
+    if (tweetIconLoadPromiseByName.has(fileName)) {
+      return tweetIconLoadPromiseByName.get(fileName);
     }
-    imageUrl = "data/icon/flags/" + fileName;
-    tweetIconUrlByName.set(fileName, imageUrl);
-    return imageUrl;
-  }
-
-  function loadTweetIcon(iconName) {
-    const fileName = iconName || "twitter.png";
-    const loadedImage = tweetIconImageByName.get(fileName);
-    if (loadedImage) {
-      return Promise.resolve(loadedImage);
-    }
-    const pending = tweetIconLoadPromiseByName.get(fileName);
-    if (pending) {
-      return pending;
-    }
-
-    const imageUrl = getTweetIconUrl(fileName);
     const promise = new Promise(function (resolve) {
-      const img = new Image();
-      let settled = false;
-      const timeoutId = window.setTimeout(function () {
-        finish(null);
-      }, 3000);
-      const finish = function (image) {
-        if (settled) {
-          return;
+      const image = new Image();
+      image.onload = async function () {
+        if (image.decode) {
+          try {
+            await image.decode();
+          } catch (error) {
+            // Some browsers reject decode() even after a successful load.
+          }
         }
-        settled = true;
-        window.clearTimeout(timeoutId);
-        if (image && image.naturalWidth > 0) {
+        if (image.naturalWidth) {
           tweetIconImageByName.set(fileName, image);
-          requestSceneRenderFor(900);
-          resolve(image);
-        } else {
-          requestSceneRenderFor(900);
-          resolve(null);
         }
+        resolve(tweetIconImageByName.get(fileName));
       };
-      const finishLoaded = function () {
-        if (typeof img.decode === "function") {
-          img.decode().then(
-            function () {
-              finish(img);
-            },
-            function () {
-              finish(img);
-            }
-          );
-        } else {
-          finish(img);
-        }
-      };
-      img.onload = finishLoaded;
-      img.onerror = function () {
-        finish(null);
-      };
-      img.src = imageUrl;
-      if (img.complete) {
-        finishLoaded();
-      }
+      image.onerror = () => resolve(null);
+      image.src = "data/icon/flags/" + fileName;
     });
     tweetIconLoadPromiseByName.set(fileName, promise);
     return promise;
   }
 
-  function applyTweetBillboardImage(billboard, iconName) {
-    const fileName = iconName || "twitter.png";
-    const loadedImage = tweetIconImageByName.get(fileName);
-    if (loadedImage && typeof billboard.setImage === "function") {
-      billboard.setImage(fileName, loadedImage);
-      return true;
-    }
-    if (loadedImage) {
-      billboard.image = loadedImage;
-      return true;
-    }
-    billboard.image = getTweetIconUrl(fileName);
-    return false;
-  }
-
-  function acquireTweetPrimitive() {
-    const pooledBillboard = billboardPool.pop();
-    const pooledLabel = labelPool.pop();
-    if (pooledBillboard && pooledLabel) {
-      return {
-        billboard: pooledBillboard,
-        label: pooledLabel,
-      };
-    }
-    return {
-      billboard: tweetBillboards.add({ show: false }),
-      label: tweetLabels.add({ show: false }),
-    };
-  }
-
-  function releaseTweetPrimitive(rendered) {
-    if (!rendered) {
-      return;
-    }
-    rendered.billboard.show = false;
-    rendered.billboard.id = undefined;
-    rendered.label.show = false;
-    rendered.label.id = undefined;
-    billboardPool.push(rendered.billboard);
-    labelPool.push(rendered.label);
-  }
-
-  function addTweetToScene(tweet, tileKey) {
-    if (!tweet || renderedTweetById.has(tweet.id)) {
-      return;
-    }
-
-    const name = tweet.text.length > labelSliceText ? tweet.text.slice(0, labelSliceText) + "..." : tweet.text;
-    const height = 200 + 500 * Math.random();
-    const position = Cesium.Cartesian3.fromDegrees(tweet.lon, tweet.lat, height);
-    const rendered = acquireTweetPrimitive();
-    const billboard = rendered.billboard;
-    const label = rendered.label;
-    const iconReady = applyTweetBillboardImage(billboard, tweet.img);
-
-    billboard.id = tweet.id;
-    billboard.position = position;
-    billboard.scale = 0.25;
-    billboard.disableDepthTestDistance = Number.POSITIVE_INFINITY;
-    billboard.translucencyByDistance = translucencyByDistance;
-    billboard.show = true;
-
-    label.id = tweet.id;
-    label.position = position;
-    label.font = "11pt Sans-Serif";
-    label.style = Cesium.LabelStyle.FILL;
-    label.fillColor = Cesium.Color.WHITE;
-    label.pixelOffset = labelPixelOffset;
-    label.text = name;
-    label.scaleByDistance = labelScaleByDistance;
-    label.verticalOrigin = labelVerticalOrigin;
-    label.disableDepthTestDistance = Number.POSITIVE_INFINITY;
-    label.translucencyByDistance = translucencyByDistance;
-    label.show = true;
-
-    renderedTweetById.set(tweet.id, {
-      billboard: billboard,
-      label: label,
-      tileKey: tileKey,
-    });
-
-    if (!iconReady) {
-      loadTweetIcon(tweet.img).then(function (image) {
-        const current = renderedTweetById.get(tweet.id);
-        if (!image || !current || current.billboard !== billboard) {
-          return;
+  function addTweetIcon(tweet, options) {
+    const fileName = tweet.img || "twitter.png";
+    const billboard = tweetBillboards.add({ ...options, scale: 0.25 });
+    const image = tweetIconImageByName.get(fileName);
+    if (image) {
+      billboard.setImage(fileName, image);
+    } else {
+      loadTweetIcon(fileName).then(function (loaded) {
+        if (loaded) {
+          billboard.setImage(fileName, loaded);
+        } else {
+          billboard.image = "data/icon/flags/" + fileName;
         }
-        applyTweetBillboardImage(billboard, tweet.img);
-        requestSceneRenderFor(900);
+        requestImageFrames();
       });
     }
+    return billboard;
   }
 
-  function removeTileFromScene(tileKey) {
-    const tweetIds = tileTweetIds.get(tileKey);
-    if (!tweetIds) {
+  // Keep a few recently visible pages for quick zoom reversals. Destroying a
+  // whole collection also releases its texture atlas, unlike hiding a label.
+  function updateLabelPages() {
+    const idle = [];
+    for (const page of tweetLabelPages) {
+      page.labels.show = page.visible;
+      if (page.visible) {
+        page.lastUsed = performance.now();
+      } else {
+        idle.push(page);
+      }
+    }
+    if (idle.length <= maxIdleLabelPages) {
       return;
     }
-
-    for (let i = 0; i < tweetIds.length; i++) {
-      const tweetId = tweetIds[i];
-      const rendered = renderedTweetById.get(tweetId);
-      if (!rendered) {
-        continue;
+    idle.sort((a, b) => a.lastUsed - b.lastUsed);
+    for (const page of idle.slice(0, idle.length - maxIdleLabelPages)) {
+      for (const tweet of page.tweets) {
+        tweet.label = null;
+        tweet.page = null;
       }
-      releaseTweetPrimitive(rendered);
-      renderedTweetById.delete(tweetId);
+      viewer.scene.primitives.remove(page.labels);
+      tweetLabelPages.splice(tweetLabelPages.indexOf(page), 1);
     }
-
-    tileTweetIds.delete(tileKey);
-    loadedTileKeys.delete(tileKey);
   }
 
-  function loadTileByKey(tileKey) {
-    if (!tweetTileIndex || loadedTileKeys.has(tileKey) || loadingTileKeys.has(tileKey)) {
-      return Promise.resolve();
+  // Store one billboard per line, sharing a single canvas upload across the batch.
+  function addLabelSheet(tweets) {
+    let x = 0;
+    let y = 0;
+    let width = 0;
+    const lines = [];
+    for (const tweet of tweets) {
+      const text = tweet.text.length > labelSliceText ? tweet.text.slice(0, labelSliceText) + "..." : tweet.text;
+      const lineWidth = Math.ceil(textMeasure.measureText(text).width) + 4;
+      if (x + lineWidth > sheetSize) {
+        x = 0;
+        y += labelRowHeight;
+      }
+      if (y + labelRowHeight > sheetSize) {
+        tweetsDirty = true;
+        break;
+      }
+      lines.push({ tweet, text, x, y, width: lineWidth });
+      x += lineWidth;
+      width = Math.max(width, x);
     }
 
-    const tileMeta = tweetTileIndex.tiles[tileKey];
-    if (!tileMeta) {
-      return Promise.resolve();
+    const sheet = document.createElement("canvas");
+    sheet.width = width;
+    sheet.height = lines[lines.length - 1].y + labelRowHeight;
+    const ctx = sheet.getContext("2d");
+    ctx.font = textMeasure.font;
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = "white";
+    for (const line of lines) {
+      ctx.fillText(line.text, line.x + 2, line.y + labelRowHeight / 2);
     }
 
-    loadingTileKeys.add(tileKey);
-    return $.getJSON("data/czml/tweet-tiles/" + tileMeta.path)
-      .then(function (tileData) {
-        const tileTweets = (tileData && tileData.tweets) || [];
-        const ids = [];
-        for (let i = 0; i < tileTweets.length; i++) {
-          const tweet = tileTweets[i];
-          addTweetToScene(tweet, tileKey);
-          ids.push(tweet.id);
-          if (!tweetTextById.has(tweet.id)) {
-            tweetTextById.set(tweet.id, tweet.text);
-          }
-        }
-        tileTweetIds.set(tileKey, ids);
-        loadedTileKeys.add(tileKey);
-        loadingDiv.innerHTML =
-          "<p>" +
-          renderedTweetById.size +
-          "/" +
-          (tweetTileIndex.totalTweets || renderedTweetById.size) +
-          " (visible tiles)</p>";
-      })
-      .always(function () {
-        loadingTileKeys.delete(tileKey);
-      });
-  }
-
-  function scheduleTileLoadByView() {
-    if (tileLoadTimer !== null) {
-      return;
+    // Start a new collection before Cesium has to repack an entire full atlas.
+    let page = tweetLabelPages[tweetLabelPages.length - 1];
+    if (!page || page.remaining < sheet.height) {
+      const labels = viewer.scene.primitives.add(new Cesium.BillboardCollection({
+        blendOption: Cesium.BlendOption.TRANSLUCENT,
+      }));
+      page = { labels, remaining: sheetSize, tweets: [] };
+      tweetLabelPages.push(page);
     }
-    tileLoadTimer = setTimeout(function () {
-      tileLoadTimer = null;
-      loadTilesByView();
-    }, tileLoadDebounceMs);
-  }
+    page.visible = true;
+    page.remaining -= sheet.height + 1;
 
-  function loadTilesByView() {
-    if (!tweetTileIndex) {
-      return;
-    }
-
-    currentVisibleTileKeys = buildVisibleTileKeySet(0);
-    const targetTileKeys = buildVisibleTileKeySet(tilePrefetchMargin);
-    const loadPromises = [];
-
-    loadedTileKeys.forEach(function (loadedTileKey) {
-      if (!targetTileKeys.has(loadedTileKey)) {
-        removeTileFromScene(loadedTileKey);
-      }
-    });
-
-    targetTileKeys.forEach(function (tileKey) {
-      loadPromises.push(loadTileByKey(tileKey));
-    });
-
-    Promise.all(loadPromises).then(function () {
-      if (!isInitialTilesLoaded) {
-        isInitialTilesLoaded = true;
-        finishLoading();
-      }
-      updateVisibleTweets();
-      viewer.scene.requestRender();
-    });
-  }
-
-  function loadSearchIndex() {
-    return $.getJSON(tweetSearchIndexUrl).then(function (searchData) {
-      const tweets = (searchData && searchData.tweets) || [];
-      for (let i = 0; i < tweets.length; i++) {
-        const item = tweets[i];
-        tweetTextById.set(item.id, item.text);
-      }
-    });
-  }
-
-  function convertLegacyTweetsToTileIndex(legacyTweets) {
-    const pseudoIndex = {
-      zoom: 9,
-      totalTweets: legacyTweets.length,
-      tiles: {
-        "9/0/0": { path: "__legacy__", count: legacyTweets.length },
-      },
-    };
-
-    tweetTileIndex = pseudoIndex;
-    const ids = [];
-    for (let i = 0; i < legacyTweets.length; i++) {
-      const src = legacyTweets[i];
-      const coords = src.position && src.position.cartographicDegrees;
-      if (!coords || coords.length < 2) {
-        continue;
-      }
-      const tweet = {
-        id: String(src.id),
-        text: String(src.text || ""),
-        lon: Number(coords[0]),
-        lat: Number(coords[1]),
-        img: src.billboard && src.billboard.image ? String(src.billboard.image) : "twitter.png",
+    const sheetId = "tweets-" + labelSheetId++;
+    for (const line of lines) {
+      const tweet = line.tweet;
+      const options = {
+        id: tweet.id,
+        position: tweet.position,
+        disableDepthTestDistance: Number.POSITIVE_INFINITY,
+        translucencyByDistance: searchQuery ? undefined : translucencyByDistance,
       };
-      if (!Number.isFinite(tweet.lon) || !Number.isFinite(tweet.lat)) {
+      if (tweet.billboard) {
+        tweet.billboard.show = true;
+        tweet.billboard.translucencyByDistance = options.translucencyByDistance;
+      } else {
+        tweet.billboard = addTweetIcon(tweet, options);
+      }
+      const label = page.labels.add({
+        ...options,
+        horizontalOrigin: Cesium.HorizontalOrigin.LEFT,
+        pixelOffset: labelPixelOffset,
+        scale: labelScale,
+        scaleByDistance: labelScaleByDistance,
+      });
+      if (line === lines[0]) {
+        label.setImage(sheetId, sheet);
+      }
+      // Canvas rows run top to bottom, Cesium subregions start at the bottom.
+      const bottom = sheet.height - line.y - labelRowHeight;
+      label.setImageSubRegion(sheetId, new Cesium.BoundingRectangle(line.x, bottom, line.width, labelRowHeight));
+      tweet.label = label;
+      tweet.page = page;
+      page.tweets.push(tweet);
+    }
+    requestImageFrames();
+  }
+
+  function cacheTweets(tile, tweets) {
+    tile.tweets = [];
+    for (const tweet of tweets) {
+      if (!Number.isFinite(tweet.lon) || !Number.isFinite(tweet.lat) || tweetTextById.has(tweet.id)) {
         continue;
       }
-      addTweetToScene(tweet, "9/0/0");
       tweetTextById.set(tweet.id, tweet.text);
-      ids.push(tweet.id);
+      const height = tweetMinHeight + (tweetMaxHeight - tweetMinHeight) * Math.random();
+      tweet.position = Cesium.Cartesian3.fromDegrees(tweet.lon, tweet.lat, height);
+      tweet.matches = tweet.text.includes(searchQuery);
+      tile.tweets.push(tweet);
     }
-    tileTweetIds.set("9/0/0", ids);
-    loadedTileKeys.add("9/0/0");
-    isInitialTilesLoaded = true;
-    finishLoading();
-    updateVisibleTweets();
-    viewer.scene.requestRender();
+    // Nearby labels tend to leave the viewport together.
+    tile.tweets.sort((a, b) => a.lon - b.lon);
+    if (tile.visible) {
+      invalidateTweets();
+    }
   }
 
-  function loadTweets() {
-    const newBillboardCollection = new Cesium.BillboardCollection();
-    const newLabelCollection = new Cesium.LabelCollection();
-    tweetBillboards = viewer.scene.primitives.add(newBillboardCollection);
-    tweetLabels = viewer.scene.primitives.add(newLabelCollection);
-    translucencyByDistance = new Cesium.NearFarScalar(500.0, 1.0, 3000000, 0.0);
-    labelPixelOffset = new Cesium.Cartesian2(20.0, 0);
-    labelScaleByDistance = new Cesium.NearFarScalar(0.0, 1.4, 7500, 0.7);
-    labelVerticalOrigin = Cesium.VerticalOrigin.CENTER;
-    labelSliceText = isSmartphone ? 10 : 20;
+  async function loadTile(tile, retry = true) {
+    tile.loading = true;
+    try {
+      const data = await $.getJSON("data/czml/tweet-tiles/" + tile.path);
+      cacheTweets(tile, data.tweets);
+    } catch (error) {
+      // A failed prefetch must not leave a permanent hole. Retry once now,
+      // and allow a fresh attempt when the camera returns to this tile.
+      if (retry) {
+        await delay(500);
+        return loadTile(tile, false);
+      }
+      tile.failed = true;
+      console.warn("Tweet tile unavailable", tile.path);
+      invalidateTweets();
+    }
+    tile.loading = false;
+  }
 
-    loadTweetIcon("twitter.png").then(function () {
-      $.getJSON(tweetTileIndexUrl)
-        .done(function (indexData) {
-          tweetTileIndex = indexData;
-          loadSearchIndex().always(function () {
-            scheduleTileLoadByView();
-            viewer.camera.changed.addEventListener(scheduleTileLoadByView);
-            window.addEventListener("resize", scheduleTileLoadByView);
-          });
-        })
-        .fail(function () {
-          $.getJSON(legacyTweetJsonUrl).done(convertLegacyTweetsToTileIndex);
+  async function loadTileIndex() {
+    try {
+      const index = await $.getJSON(tweetTileIndexUrl);
+      tileZoom = index.zoom;
+      for (const [key, tile] of Object.entries(index.tiles)) {
+        const [, x, y] = key.split("/");
+        tweetTiles.push({ x: Number(x), y: Number(y), path: tile.path });
+      }
+    } catch (error) {
+      const tweets = await $.getJSON(legacyTweetJsonUrl);
+      // Group the original CZML like the z9 files so both use the same view bounds.
+      const groups = new Map();
+      for (const src of tweets) {
+        const coords = (src.position && src.position.cartographicDegrees) || [];
+        const lon = Number(coords[0]);
+        const lat = Number(coords[1]);
+        if (!Number.isFinite(lon) || !Number.isFinite(lat)) {
+          continue;
+        }
+        const { x, y } = lonLatToTileXY(lon, lat, tileZoom);
+        const key = x + "/" + y;
+        if (!groups.has(key)) {
+          groups.set(key, { x, y, tweets: [] });
+        }
+        groups.get(key).tweets.push({
+          id: String(src.id),
+          text: String(src.text || ""),
+          lon,
+          lat,
+          img: src.billboard && src.billboard.image,
         });
+      }
+      for (const tile of groups.values()) {
+        cacheTweets(tile, tile.tweets);
+        tweetTiles.push(tile);
+      }
+    }
+  }
+
+  function prepareTweetData() {
+    const icon = loadTweetIcon("twitter.png");
+    // A slow icon must not block the map. Late arrivals still update the billboards.
+    return Promise.all([loadTileIndex(), Promise.race([icon, delay(3000)])]).catch(function (error) {
+      console.warn("Tweet data unavailable", error);
     });
+  }
+
+  async function loadTweets() {
+    await tweetDataPromise;
+    tweetBillboards = viewer.scene.primitives.add(new Cesium.BillboardCollection({
+      blendOption: Cesium.BlendOption.TRANSLUCENT,
+    }));
+    viewer.scene.preRender.addEventListener(updateVisibleTweets);
+    viewer.scene.postRender.addEventListener(renderPendingImages);
+    invalidateTweets();
   }
 
   function finishLoading() {
     applyTweetDisplayTone();
-    requestSceneRenderFor(1500);
-    setTimeout(function () {
-      fadeInOut(blackOutDiv, 0);
-      fadeInOut(loadingDiv, 0);
-      if (!arReturnLocation && !isArReturnNavigation) {
-        changeViewPoint(2, 3);
-      } else {
-        viewer.scene.requestRender();
-      }
-    }, 1000);
-
-    setupVisibilityCulling();
-    descriptionBalloon();
     loadingDiv.innerHTML = "<p class='twCounter'>Completed.</p>";
+    fadeInOut(blackOutDiv, 0);
+    fadeInOut(loadingDiv, 0);
+    if (!arReturnLocation && !isArReturnNavigation) {
+      changeViewPoint(2, 3);
+    }
+    descriptionBalloon();
   }
 
   function descriptionBalloon() {
@@ -1203,42 +1043,27 @@
 
   function textSearch() {
     $(tweetMessageDiv).hide();
-    const searchQuery = String(document.getElementById("searchQuery").value).trim();
-    const matchedIdSet = searchQuery === "" ? null : new Set();
-
-    if (searchQuery !== "") {
-      tweetTextById.forEach(function (text, id) {
-        if (text.includes(searchQuery)) {
-          matchedIdSet.add(id);
-        }
-      });
-    }
-
-    if (!tweetBillboards || !tweetLabels) {
-      return;
-    }
-
-    renderedTweetById.forEach(function (rendered, tweetId) {
-      const billboard = rendered.billboard;
-      const label = rendered.label;
-
-      const matched = !matchedIdSet || matchedIdSet.has(tweetId);
-      if (matched) {
-        if (searchQuery === "") {
-          billboard.translucencyByDistance = translucencyByDistance;
-          label.translucencyByDistance = translucencyByDistance;
-        } else {
-          billboard.translucencyByDistance = undefined;
-          label.translucencyByDistance = undefined;
-        }
-      } else {
-        billboard.translucencyByDistance = translucencyByDistance;
-        label.translucencyByDistance = translucencyByDistance;
+    const wasSearching = !!searchQuery;
+    searchQuery = String(document.getElementById("searchQuery").value).trim();
+    for (const tile of tweetTiles) {
+      if (!tile.tweets) {
+        continue;
       }
-    });
-
-    visibleFilterIds = matchedIdSet;
-    updateVisibleTweets();
+      for (const tweet of tile.tweets) {
+        tweet.matches = tweet.text.includes(searchQuery);
+        if (tweet.label && tweet.matches) {
+          const fade = searchQuery ? undefined : translucencyByDistance;
+          tweet.billboard.translucencyByDistance = fade;
+          tweet.label.translucencyByDistance = fade;
+        }
+      }
+    }
+    if (tweetBillboards) {
+      if (wasSearching !== !!searchQuery) {
+        updateTileRange();
+      }
+      invalidateTweets();
+    }
   }
 
   function fadeInOut(layer, param) {

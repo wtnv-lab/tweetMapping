@@ -22,7 +22,7 @@
 ## 必要環境
 
 - Web サーバーで静的配信できる環境（ローカル検証時も `file://` 直開きは非推奨）
-- Node.js（`tools/build-tweet-tiles.js` 実行時のみ）
+- Node.js（タイル再生成と描画テスト用。サイトの配信には不要）
 
 ## ローカル起動
 
@@ -68,7 +68,8 @@ tweetMapping/
 │   ├── logo.png               # タイトルロゴ
 │   └── loading.gif            # ローディング画像
 ├── tools/
-│   └── build-tweet-tiles.js   # tweets.json から tile/search/index を再生成
+│   ├── build-tweet-tiles.js   # tweets.json から tile/search/index を再生成
+│   └── check-map-rendering.js # 地図版の表示検証と描画時間の計測
 ├── font/                      # アイコンフォント
 ├── .htaccess                  # Apache向け gzip / cache ヘッダー設定
 └── CNAME                      # GitHub Pages用カスタムドメイン設定
@@ -78,8 +79,9 @@ tweetMapping/
 
 ### `js/main.js`（地図版）
 
-- `data/czml/tweet-tiles/index.json` を読み、現在視野に必要なタイルのみ遅延ロード
-- `data/czml/tweet-tiles/search.json` を使って全文検索を実行
+- `data/czml/tweet-tiles/index.json` から視野内と周辺1タイルのデータを取得し、同じページ内で再利用
+- タイル内の投稿本文を検索し、移動先で取得した投稿にも検索条件を適用。`search.json` は引き続き生成するが、地図版での取得は不要
+- 視野に入ったラベルをCanvasでまとめて画像化し、投稿ごとに1行をCesiumのビルボードとして描画。画面外の画像は直近の数枚を残して解放
 - タイル索引が読めない場合は `data/czml/tweets.json` にフォールバック
 - 端末判定によりスマホでは軽量寄り挙動（ベースレイヤー、表示文字数など）へ切り替え
 - ARページから戻る際、クエリ/`sessionStorage` 経由で位置復元
@@ -114,6 +116,21 @@ node tools/build-tweet-tiles.js
 - `data/czml/tweet-tiles/index.json`
 - `data/czml/tweet-tiles/search.json`
 - `data/czml/tweet-tiles/tiles/*.json`
+
+## 地図版の描画テスト
+
+Google Chrome と Node.js を使用します。リポジトリ直下で次を実行すると、テスト専用の依存関係を一時ディレクトリにインストールできます。
+
+```bash
+test_dir=$(mktemp -d)
+npm install --prefix "$test_dir" --ignore-scripts --no-audit --no-fund cesium@1.138.0 playwright-core@1.62.1
+NODE_PATH="$test_dir/node_modules" node tools/check-map-rendering.js
+NODE_PATH="$test_dir/node_modules" node tools/check-map-rendering.js --mobile
+```
+
+実データの投稿高度をテスト時だけ固定し、東京、皇居周辺、広域へのズーム、検索と解除でアイコンとラベルの件数・IDを照合します。データや初期視点の変更時は期待件数も確認してください。`--main=パス` で比較用の旧版の `main.js` を指定できます。
+
+`readyMs` は投稿の表示開始から東京の全表示対象が描画可能になるまでの時間です。ズームは36フレーム分の所要時間と最長フレーム間隔を表示します。`labelMiB` は文字画像用テクスチャの合計です。背景地図の通信と起動演出は除外し、`--mobile` では同じPC上でスマホ幅とタッチ入力を再現します。
 
 ## 運用時の注意
 
