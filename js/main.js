@@ -75,9 +75,12 @@
   let tweetDataPromise;
   let searchQuery = "";
   let tweetsDirty = true;
+  let detailDensity = 1;
+  let detailPending = false;
   let imageFramesLeft = 0;
   let lastWidth = 0;
   let lastHeight = 0;
+  let lastPixelRatio = 0;
   let locationTrackingEnabled = false;
   let locationWatchId = null;
   let lastTrackingCameraUpdateAt = 0;
@@ -92,6 +95,7 @@
   const viewProjection = new Cesium.Matrix4();
   const lastViewProjection = new Cesium.Matrix4();
   const translucencyByDistance = new Cesium.NearFarScalar(500.0, 1.0, 3000000, 0.0);
+  const iconSize = 16;
   const labelPixelOffset = new Cesium.Cartesian2(18.0, 0);
   const labelScaleByDistance = new Cesium.NearFarScalar(0.0, 1.4, 7500, 0.7);
   const labelSliceText = isSmartphone ? 10 : 20;
@@ -101,6 +105,9 @@
   const sheetSize = 1022;
   const labelScale = (11 * 96 / 72) / labelFontPx;
   const batchSize = 320;
+  const detailLimit = isSmartphone ? 240 : 320;
+  // Limit extra framebuffer work (including the background) on large displays.
+  const detailPixelBudget = isSmartphone ? 1400000 : 4200000;
   const maxIdleLabelPages = isSmartphone ? 2 : 4;
   const textMeasure = document.createElement("canvas").getContext("2d");
   textMeasure.font = labelFontPx + "px sans-serif";
@@ -181,6 +188,8 @@
       useBrowserRecommendedResolution: true,
     });
 
+    // Cesium defaults to nearest-neighbour CSS upscaling on high-DPI screens.
+    viewer.canvas.style.imageRendering = "auto";
     applySmartphoneGoogle2DLayer();
     if (!baseImageryLayer) {
       baseImageryLayer = viewer.imageryLayers.get(0);
@@ -389,6 +398,7 @@
     const canvas = viewer.scene.canvas;
     const width = canvas.clientWidth;
     const height = canvas.clientHeight;
+    const pixelRatio = window.devicePixelRatio || 1;
     if (!width || !height) {
       return;
     }
@@ -397,9 +407,10 @@
       width !== lastWidth ||
       height !== lastHeight ||
       !Cesium.Matrix4.equals(viewProjection, lastViewProjection);
-    if (!viewChanged && !tweetsDirty) {
+    if (!viewChanged && !tweetsDirty && pixelRatio === lastPixelRatio) {
       return;
     }
+    lastPixelRatio = pixelRatio;
     if (viewChanged) {
       lastWidth = width;
       lastHeight = height;
@@ -411,6 +422,8 @@
     const limitX = 1 + (2 * cullMarginPx) / width;
     const limitY = 1 + (2 * cullMarginPx) / height;
     const newTweets = [];
+    const near = camera.positionCartographic.height < labelScaleByDistance.far + tweetMaxHeight;
+    const detailCandidates = [];
     let waiting = false;
     for (const page of tweetLabelPages) {
       page.visible = false;
@@ -426,6 +439,9 @@
       tile.wasVisible = tile.visible;
       for (const tweet of tile.tweets) {
         const visible = tile.visible && tweet.matches && onScreen(tweet.position, limitX, limitY);
+        if (near && visible && detailCandidates.length <= detailLimit) {
+          detailCandidates.push(tweet);
+        }
         if (!tweet.label) {
           if (visible && newTweets.length < batchSize) {
             newTweets.push(tweet);
@@ -446,8 +462,55 @@
     if (newTweets.length) {
       addLabelSheet(newTweets);
     }
+    updateDetailLabels(detailCandidates, waiting || tweetsDirty);
     updateLabelPages();
     initialTilesReady = !waiting && !tweetsDirty;
+  }
+
+  function updateDetailLabels(candidates, loading) {
+    // Leave some headroom before switching back to avoid resizing on every small pan.
+    const detailedView = candidates.length > 0 && (detailDensity > 1
+      ? candidates.length <= detailLimit
+      : !loading && candidates.length <= detailLimit * 0.8);
+    const maxScale = Math.sqrt(detailPixelBudget / (lastWidth * lastHeight));
+    const scale = detailedView ? Math.max(1, Math.min(lastPixelRatio, 2, maxScale)) : 1;
+    if (viewer.resolutionScale !== scale) {
+      viewer.resolutionScale = scale;
+      viewer.scene.requestRender();
+    }
+    // Avoid undersampling small strokes when there is only one output pixel per CSS pixel.
+    const density = detailedView ? (scale > 1.25 ? 2 : 1.5) : 1;
+    if (density !== detailDensity) {
+      for (const page of tweetLabelPages.filter((page) => page.density > 1)) {
+        removeLabelPage(page);
+      }
+      detailDensity = density;
+    }
+    detailPending = false;
+    if (!detailedView) {
+      return;
+    }
+    if (!loading) {
+      const missing = candidates.filter((tweet) => !tweet.detail);
+      if (missing.length) {
+        addLabelSheet(missing, density);
+      }
+    }
+
+    // Leave the fast label visible while its higher-resolution replacement uploads.
+    for (const page of tweetLabelPages) {
+      if (page.density === 1) {
+        continue;
+      }
+      for (const tweet of page.tweets) {
+        tweet.detail.show = tweet.billboard.show && tweet.detail.ready;
+        if (tweet.billboard.show) {
+          tweet.label.show = !tweet.detail.show;
+          page.visible = true;
+          detailPending = detailPending || !tweet.detail.ready;
+        }
+      }
+    }
   }
 
   function lonLatToTileXY(lon, lat, z) {
@@ -508,9 +571,12 @@
   function renderPendingImages() {
     if (
       imageFramesLeft &&
-      (!tweetBillboards.ready || tweetLabelPages.some((page) => page.visible && !page.labels.ready))
+      (detailPending || !tweetBillboards.ready || tweetLabelPages.some((page) => page.visible && !page.labels.ready))
     ) {
       imageFramesLeft--;
+      if (detailPending) {
+        tweetsDirty = true;
+      }
       viewer.scene.requestRender();
       return;
     }
@@ -519,6 +585,19 @@
       openingFinished = true;
       finishLoading();
     }
+  }
+
+  // Prefilter the 64px icon once; the atlas only uses bilinear filtering at draw time.
+  function prepareTweetIcon(image) {
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = iconSize * 2;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      return image;
+    }
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+    return canvas;
   }
 
   function loadTweetIcon(fileName) {
@@ -536,7 +615,7 @@
           }
         }
         if (image.naturalWidth) {
-          tweetIconImageByName.set(fileName, image);
+          tweetIconImageByName.set(fileName, prepareTweetIcon(image));
         }
         resolve(tweetIconImageByName.get(fileName));
       };
@@ -549,7 +628,7 @@
 
   function addTweetIcon(tweet, options) {
     const fileName = tweet.img || "twitter.png";
-    const billboard = tweetBillboards.add({ ...options, scale: 0.25 });
+    const billboard = tweetBillboards.add({ ...options, width: iconSize, height: iconSize });
     const image = tweetIconImageByName.get(fileName);
     if (image) {
       billboard.setImage(fileName, image);
@@ -583,29 +662,41 @@
     }
     idle.sort((a, b) => a.lastUsed - b.lastUsed);
     for (const page of idle.slice(0, idle.length - maxIdleLabelPages)) {
-      for (const tweet of page.tweets) {
-        tweet.label = null;
-        tweet.page = null;
-      }
-      viewer.scene.primitives.remove(page.labels);
-      tweetLabelPages.splice(tweetLabelPages.indexOf(page), 1);
+      removeLabelPage(page);
     }
   }
 
+  function removeLabelPage(page) {
+    for (const tweet of page.tweets) {
+      if (page.density > 1) {
+        tweet.detail = null;
+        if (tweet.label) {
+          tweet.label.show = tweet.billboard.show;
+        }
+      } else {
+        tweet.label = null;
+        tweet.page = null;
+      }
+    }
+    viewer.scene.primitives.remove(page.labels);
+    tweetLabelPages.splice(tweetLabelPages.indexOf(page), 1);
+  }
+
   // Store one billboard per line, sharing a single canvas upload across the batch.
-  function addLabelSheet(tweets) {
+  function addLabelSheet(tweets, density = 1) {
+    const rowHeight = labelRowHeight * density;
     let x = 0;
     let y = 0;
     let width = 0;
     const lines = [];
     for (const tweet of tweets) {
       const text = tweet.text.length > labelSliceText ? tweet.text.slice(0, labelSliceText) + "..." : tweet.text;
-      const lineWidth = Math.ceil(textMeasure.measureText(text).width) + 4;
+      const lineWidth = Math.ceil((textMeasure.measureText(text).width + 4) * density);
       if (x + lineWidth > sheetSize) {
         x = 0;
-        y += labelRowHeight;
+        y += rowHeight;
       }
-      if (y + labelRowHeight > sheetSize) {
+      if (y + rowHeight > sheetSize) {
         tweetsDirty = true;
         break;
       }
@@ -616,22 +707,23 @@
 
     const sheet = document.createElement("canvas");
     sheet.width = width;
-    sheet.height = lines[lines.length - 1].y + labelRowHeight;
+    sheet.height = lines[lines.length - 1].y + rowHeight;
     const ctx = sheet.getContext("2d");
+    ctx.scale(density, density);
     ctx.font = textMeasure.font;
     ctx.textBaseline = "middle";
     ctx.fillStyle = "white";
     for (const line of lines) {
-      ctx.fillText(line.text, line.x + 2, line.y + labelRowHeight / 2);
+      ctx.fillText(line.text, line.x / density + 2, line.y / density + labelRowHeight / 2);
     }
 
     // Start a new collection before Cesium has to repack an entire full atlas.
-    let page = tweetLabelPages[tweetLabelPages.length - 1];
-    if (!page || page.remaining < sheet.height) {
+    let page = tweetLabelPages.find((entry) => entry.density === density && entry.remaining >= sheet.height);
+    if (!page) {
       const labels = viewer.scene.primitives.add(new Cesium.BillboardCollection({
         blendOption: Cesium.BlendOption.TRANSLUCENT,
       }));
-      page = { labels, remaining: sheetSize, tweets: [] };
+      page = { labels, remaining: sheetSize, tweets: [], density };
       tweetLabelPages.push(page);
     }
     page.visible = true;
@@ -646,27 +738,31 @@
         disableDepthTestDistance: Number.POSITIVE_INFINITY,
         translucencyByDistance: searchQuery ? undefined : translucencyByDistance,
       };
-      if (tweet.billboard) {
-        tweet.billboard.show = true;
-        tweet.billboard.translucencyByDistance = options.translucencyByDistance;
-      } else {
-        tweet.billboard = addTweetIcon(tweet, options);
-      }
       const label = page.labels.add({
         ...options,
         horizontalOrigin: Cesium.HorizontalOrigin.LEFT,
         pixelOffset: labelPixelOffset,
-        scale: labelScale,
+        scale: labelScale / density,
         scaleByDistance: labelScaleByDistance,
       });
       if (line === lines[0]) {
         label.setImage(sheetId, sheet);
       }
       // Canvas rows run top to bottom, Cesium subregions start at the bottom.
-      const bottom = sheet.height - line.y - labelRowHeight;
-      label.setImageSubRegion(sheetId, new Cesium.BoundingRectangle(line.x, bottom, line.width, labelRowHeight));
-      tweet.label = label;
-      tweet.page = page;
+      const bottom = sheet.height - line.y - rowHeight;
+      label.setImageSubRegion(sheetId, new Cesium.BoundingRectangle(line.x, bottom, line.width, rowHeight));
+      if (density > 1) {
+        tweet.detail = label;
+      } else {
+        if (tweet.billboard) {
+          tweet.billboard.show = true;
+          tweet.billboard.translucencyByDistance = options.translucencyByDistance;
+        } else {
+          tweet.billboard = addTweetIcon(tweet, options);
+        }
+        tweet.label = label;
+        tweet.page = page;
+      }
       page.tweets.push(tweet);
     }
     requestImageFrames();
@@ -1051,10 +1147,15 @@
       }
       for (const tweet of tile.tweets) {
         tweet.matches = tweet.text.includes(searchQuery);
-        if (tweet.label && tweet.matches) {
+        if (tweet.matches) {
           const fade = searchQuery ? undefined : translucencyByDistance;
-          tweet.billboard.translucencyByDistance = fade;
-          tweet.label.translucencyByDistance = fade;
+          if (tweet.label) {
+            tweet.billboard.translucencyByDistance = fade;
+            tweet.label.translucencyByDistance = fade;
+          }
+          if (tweet.detail) {
+            tweet.detail.translucencyByDistance = fade;
+          }
         }
       }
     }

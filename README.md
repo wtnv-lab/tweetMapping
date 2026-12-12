@@ -82,6 +82,8 @@ tweetMapping/
 - `data/czml/tweet-tiles/index.json` から視野内と周辺1タイルのデータを取得し、同じページ内で再利用
 - タイル内の投稿本文を検索し、移動先で取得した投稿にも検索条件を適用。`search.json` は引き続き生成するが、地図版での取得は不要
 - 視野に入ったラベルをCanvasでまとめて画像化し、投稿ごとに1行をCesiumのビルボードとして描画。画面外の画像は直近の数枚を残して解放
+- アイコンは読み込み時に一度だけ32pxに縮小し、16pxで表示。近景で投稿数が少ないときは、通常のラベルを表示しながら1.5倍または2倍の解像度の画像を準備し、同じ表示サイズで切り替え
+- 高密度画面では近景の描画倍率を最大2倍とし、画面の総画素数に応じて制限。広域や投稿の密集時は等倍に戻し、近景用の画像を解放
 - タイル索引が読めない場合は `data/czml/tweets.json` にフォールバック
 - 端末判定によりスマホでは軽量寄り挙動（ベースレイヤー、表示文字数など）へ切り替え
 - ARページから戻る際、クエリ/`sessionStorage` 経由で位置復元
@@ -126,9 +128,13 @@ test_dir=$(mktemp -d)
 npm install --prefix "$test_dir" --ignore-scripts --no-audit --no-fund cesium@1.138.0 playwright-core@1.62.1
 NODE_PATH="$test_dir/node_modules" node tools/check-map-rendering.js
 NODE_PATH="$test_dir/node_modules" node tools/check-map-rendering.js --mobile
+NODE_PATH="$test_dir/node_modules" node tools/check-map-rendering.js --hidpi --screenshot="$test_dir/near.png"
+NODE_PATH="$test_dir/node_modules" node tools/check-map-rendering.js --mobile --hidpi
 ```
 
 実データの投稿高度をテスト時だけ固定し、東京、皇居周辺、広域へのズーム、検索と解除でアイコンとラベルの件数・IDを照合します。データや初期視点の変更時は期待件数も確認してください。`--main=パス` で比較用の旧版の `main.js` を指定できます。
+
+`--hidpi` は画面のピクセル比を2倍にし、`--screenshot=パス` は皇居周辺の画面を保存します。現行版では近景への切り替え中のラベルの欠落・重複、文字画像の高さ（`labelHeights`）、描画倍率（`scale`）、表示サイズの維持も検証します。旧版との比較時は画質関連の検証を省略します。
 
 `readyMs` は投稿の表示開始から東京の全表示対象が描画可能になるまでの時間です。ズームは36フレーム分の所要時間と最長フレーム間隔を表示します。`labelMiB` は文字画像用テクスチャの合計です。背景地図の通信と起動演出は除外し、`--mobile` では同じPC上でスマホ幅とタッチ入力を再現します。
 
