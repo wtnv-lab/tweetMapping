@@ -10,13 +10,20 @@ const { chromium } = require("playwright-core");
 const root = path.resolve(__dirname, "..");
 const cesium = path.join(path.dirname(require.resolve("cesium/package.json")), "Build/Cesium");
 const mobile = process.argv.includes("--mobile");
+const hidpi = process.argv.includes("--hidpi");
+const screenshot = process.argv.find((arg) => arg.startsWith("--screenshot="));
 const main = process.argv.find((arg) => arg.startsWith("--main="));
 const source = fs.readFileSync(main ? main.slice(7) : path.join(root, "js/main.js"), "utf8");
 const viewport = mobile ? { width: 390, height: 820 } : { width: 1280, height: 720 };
 const origin = "http://localhost";
 
 async function run(browser) {
-  const page = await browser.newPage({ viewport, isMobile: mobile, hasTouch: mobile });
+  const page = await browser.newPage({
+    viewport,
+    isMobile: mobile,
+    hasTouch: mobile,
+    deviceScaleFactor: hidpi ? 2 : 1,
+  });
   const errors = [];
   const requests = [];
   page.on("pageerror", (error) => errors.push(error.message));
@@ -66,6 +73,9 @@ async function run(browser) {
       window.readMap = () => {
         const icons = [];
         const labels = [];
+        const readyLabels = [];
+        const labelHeights = new Set();
+        const displayHeights = new Set();
         let textureBytes = 0;
         let ready = true;
         for (let i = 0; i < scene.primitives.length; i++) {
@@ -82,37 +92,88 @@ async function run(browser) {
           for (let j = 0; j < collection.length; j++) {
             const item = collection.get(j);
             if (item.show) {
-              (i === 0 ? icons : labels).push(item.id);
+              if (i === 0) {
+                icons.push(item.id);
+              } else {
+                labels.push(item.id);
+                if (item.ready) {
+                  readyLabels.push(item.id);
+                }
+                labelHeights.add(item.height);
+                displayHeights.add(item.height * item.scale);
+              }
             }
           }
         }
-        return { icons, labels, ready, labelMiB: Math.round(textureBytes / 1048576) };
+        return {
+          icons, labels, ready, readyLabels,
+          labelMiB: Math.round(textureBytes / 1048576),
+          labelHeights: [...labelHeights],
+          displayHeights: [...displayHeights],
+          scale: scene.drawingBufferWidth / scene.canvas.clientWidth,
+          imageRendering: getComputedStyle(scene.canvas).imageRendering,
+        };
+      };
+      // Observe the initial switch only, outside the timed zoom benchmark.
+      window.watchLabels = () => {
+        const frames = [];
+        const stop = scene.postRender.addEventListener(() => frames.push(readMap().readyLabels));
+        window.finishWatching = () => {
+          stop();
+          return frames;
+        };
       };
       window.started = performance.now();
       atRange(30000, 139.7514233, 35.6762375, -60);
     };
   });
   await page.goto(origin + "/index.html");
-  const check = async (name, count) => {
-    await page.waitForFunction((n) => {
+  let normalSize;
+  const check = async (name, count, detail = false) => {
+    const expectedHeight = detail ? (hidpi ? 32 : 24) : 16;
+    const expectedScale = detail && hidpi ? 2 : 1;
+    await page.waitForFunction(({ count, height, scale, compare }) => {
       if (!window.readMap) {
         return false;
       }
       const map = readMap();
-      return map.ready && map.icons.length === n && map.labels.length === n;
-    }, count, { timeout: 10000 });
-    const { icons, labels, labelMiB, elapsed } = await page.evaluate(() => ({
+      const settled = map.labelHeights.length === 1 && map.labelHeights[0] === height && map.scale === scale;
+      return map.ready && map.icons.length === count && map.labels.length === count && (compare || settled);
+    }, { count, height: expectedHeight, scale: expectedScale, compare: !!main }, { timeout: 10000 });
+    const map = await page.evaluate(() => ({
       ...readMap(),
       elapsed: Math.round(performance.now() - started),
     }));
+    const { icons, labels, labelMiB, elapsed, labelHeights, scale } = map;
     assert.deepEqual(labels.sort(), icons.sort(), name);
     assert.equal(new Set(icons).size, count, name);
-    console.log(name, { count, labelMiB, ...(name === "Tokyo" && { readyMs: elapsed }) });
+    if (!main) {
+      assert.equal(map.imageRendering, "auto", name);
+      normalSize ??= map.displayHeights[0];
+      assert.deepEqual(map.displayHeights, [normalSize], name);
+    }
+    console.log(name, { count, labelMiB, labelHeights, scale, ...(name === "Tokyo" && { readyMs: elapsed }) });
     return icons;
   };
-  await check("Tokyo", mobile ? 2861 : 3041);
-  await page.evaluate(() => atRange(2000));
-  const near = await check("Near", mobile ? 147 : 78);
+  const tokyo = await check("Tokyo", mobile ? 2861 : 3041);
+  await page.evaluate(() => {
+    watchLabels();
+    atRange(2000);
+  });
+  const near = await check("Near", mobile ? 147 : 78, true);
+  const frames = await page.evaluate(() => finishWatching());
+  if (!main) {
+    const retained = near.filter((id) => tokyo.includes(id));
+    assert.ok(frames.length && retained.length);
+    for (const frame of frames) {
+      const ids = new Set(frame);
+      assert.equal(ids.size, frame.length, "Duplicate label during detail switch");
+      assert.ok(retained.every((id) => ids.has(id)), "Missing label during detail switch");
+    }
+  }
+  if (screenshot) {
+    await page.screenshot({ path: screenshot.slice("--screenshot=".length) });
+  }
   const move = async (from, to) => {
     const times = await page.evaluate(async ([from, to]) => {
       let previous = await new Promise(requestAnimationFrame);
@@ -133,13 +194,13 @@ async function run(browser) {
   await move(2000, 1000000);
   await check("Wide", mobile ? 5121 : 5295);
   await move(1000000, 2000);
-  assert.deepEqual(await check("Return", near.length), near);
+  assert.deepEqual(await check("Return", near.length, true), near);
   await page.fill("#searchQuery", "地震");
   await page.evaluate(() => textSearch());
-  await check("Filtered", mobile ? 4 : 2);
+  await check("Filtered", mobile ? 4 : 2, true);
   await page.fill("#searchQuery", "");
   await page.evaluate(() => textSearch());
-  assert.deepEqual(await check("Cleared", near.length), near);
+  assert.deepEqual(await check("Cleared", near.length, true), near);
   assert.deepEqual(errors, []);
   console.log("JSON requests", requests.length);
 }
