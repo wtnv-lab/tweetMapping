@@ -94,11 +94,13 @@
   const tweetMaxHeight = 700;
   const viewProjection = new Cesium.Matrix4();
   const lastViewProjection = new Cesium.Matrix4();
-  const translucencyByDistance = new Cesium.NearFarScalar(500.0, 1.0, 3000000, 0.0);
   const iconSize = 16;
+  const pickRadiusPx = isSmartphone ? 14 : 8;
   const labelPixelOffset = new Cesium.Cartesian2(18.0, 0);
-  const labelScaleByDistance = new Cesium.NearFarScalar(0.0, 1.4, 7500, 0.7);
-  const readingHeightMeters = 100000;
+  // Use the same GPU curves at every texture density, with ~15px text at 25km.
+  const labelScaleByDistance = new Cesium.NearFarScalar(0, 1.15, 500000, 0.7);
+  const translucencyByDistance = new Cesium.NearFarScalar(0, 1, 3000000, 0);
+  const detailHeightMeters = 7500 + tweetMaxHeight;
   const labelSliceText = isSmartphone ? 10 : 20;
   const labelFontPx = 12;
   const labelRowHeight = 16;
@@ -423,10 +425,7 @@
     const limitX = 1 + (2 * cullMarginPx) / width;
     const limitY = 1 + (2 * cullMarginPx) / height;
     const newTweets = [];
-    const altitude = camera.positionCartographic.height;
-    const near = altitude < labelScaleByDistance.far + tweetMaxHeight;
-    // Keep the full 11pt size at intermediate zoom on both desktop and mobile.
-    const scaleByDistance = !near && altitude < readingHeightMeters ? undefined : labelScaleByDistance;
+    const near = camera.positionCartographic.height < detailHeightMeters;
     const detailCandidates = [];
     let waiting = false;
     for (const page of tweetLabelPages) {
@@ -459,13 +458,12 @@
           tweet.label.show = visible;
         }
         if (visible) {
-          tweet.label.scaleByDistance = scaleByDistance;
           tweet.page.visible = true;
         }
       }
     }
     if (newTweets.length) {
-      addLabelSheet(newTweets, 1, scaleByDistance);
+      addLabelSheet(newTweets, 1);
     }
     updateDetailLabels(detailCandidates, waiting || tweetsDirty);
     updateLabelPages();
@@ -498,7 +496,7 @@
     if (!loading) {
       const missing = candidates.filter((tweet) => !tweet.detail);
       if (missing.length) {
-        addLabelSheet(missing, density, labelScaleByDistance);
+        addLabelSheet(missing, density);
       }
     }
 
@@ -688,7 +686,7 @@
   }
 
   // Store one billboard per line, sharing a single canvas upload across the batch.
-  function addLabelSheet(tweets, density, scaleByDistance) {
+  function addLabelSheet(tweets, density) {
     const rowHeight = labelRowHeight * density;
     let x = 0;
     let y = 0;
@@ -748,7 +746,7 @@
         horizontalOrigin: Cesium.HorizontalOrigin.LEFT,
         pixelOffset: labelPixelOffset,
         scale: labelScale / density,
-        scaleByDistance,
+        scaleByDistance: labelScaleByDistance,
       });
       if (line === lines[0]) {
         label.setImage(sheetId, sheet);
@@ -879,6 +877,25 @@
     descriptionBalloon();
   }
 
+  function pickTweet(position) {
+    const scene = viewer.scene;
+    // Cesium searches from the center outwards in drawing-buffer pixels.
+    const size = 2 * Math.ceil(pickRadiusPx * scene.drawingBufferWidth / scene.canvas.clientWidth) + 1;
+    // A 3D building in the center would otherwise mask nearby text during this pick.
+    const tileset = photogrammetryTileset;
+    const wasVisible = tileset?.show;
+    try {
+      if (wasVisible) {
+        tileset.show = false;
+      }
+      return scene.pick(position, size, size);
+    } finally {
+      if (wasVisible) {
+        tileset.show = true;
+      }
+    }
+  }
+
   function descriptionBalloon() {
     $(".functions,.general-button").click(function () {
       $(tweetMessageDiv).hide();
@@ -888,22 +905,16 @@
       $(tweetMessageDiv).fadeOut(100);
     });
 
-    viewer.screenSpaceEventHandler.setInputAction(function onLeftClick(movement) {
-      const cameraPosRadians = viewer.camera.positionCartographic;
-      const cameraPosLongitude = Cesium.Math.toDegrees(cameraPosRadians.longitude);
-
-      const pickedObject = viewer.scene.pick(movement.position);
-      if (!pickedObject) {
-        $(tweetMessageDiv).hide();
+    viewer.screenSpaceEventHandler.setInputAction(function onLeftClick({ position }) {
+      const picked = pickTweet(position);
+      const text = tweetTextById.get(picked?.id);
+      const primitivePosition = picked?.primitive?.position;
+      const balloon = $(tweetMessageDiv).stop(true, true).hide();
+      if (!text || !primitivePosition) {
         return;
       }
 
-      const primitivePosition = pickedObject.primitive && pickedObject.primitive.position;
-      if (!primitivePosition) {
-        $(tweetMessageDiv).hide();
-        return;
-      }
-
+      const cameraPosLongitude = Cesium.Math.toDegrees(viewer.camera.positionCartographic.longitude);
       const objectPosCartographic = Cesium.Cartographic.fromCartesian(primitivePosition);
       const objectPosLongitude = Cesium.Math.toDegrees(objectPosCartographic.longitude);
       const distanceLongitude = Math.abs(cameraPosLongitude - objectPosLongitude);
@@ -911,47 +922,18 @@
         return;
       }
 
-      const pickedObjectId = pickedObject.id.toString();
-      const text = tweetTextById.get(pickedObjectId);
-      if (!text) {
-        return;
-      }
+      balloon.text(text.replace(/&lt;/g, "<").replace(/&gt;/g, ">")).fadeIn(200);
+      const width = balloon.outerWidth();
       const windowWidth = $(window).width();
-      $(tweetMessageDiv).fadeIn(200);
-      adjustDivPosition();
-
-      $(window).click(function (e) {
-        $(window).off("click");
-        const rightMargin = windowWidth - e.pageX;
-        $(tweetMessageDiv).html(text);
-
-        if (!isSmartphone) {
-          if (rightMargin < 320) {
-            $(tweetMessageDiv).offset({ top: e.pageY + 8, left: e.pageX - 312 });
-          } else {
-            $(tweetMessageDiv).offset({ top: e.pageY + 8, left: e.pageX + 8 });
-          }
-        } else {
-          $(tweetMessageDiv).offset({
-            top: e.pageY + 8,
-            left: windowWidth * 0.5 - 160,
-          });
-        }
-      });
-    }, Cesium.ScreenSpaceEventType.LEFT_DOWN);
-  }
-
-  function adjustDivPosition() {
-    setTimeout(function () {
-      const windowHeight = $(window).height();
-      const pos = $(tweetMessageDiv).offset().top;
-      const height = $(tweetMessageDiv).height();
-      if (windowHeight - (pos + height) < 0) {
-        $(tweetMessageDiv).offset({
-          top: windowHeight - height - 12,
-        });
+      let left = position.x + 8;
+      if (isSmartphone) {
+        left = (windowWidth - width) / 2;
+      } else if (left + width > windowWidth) {
+        left = position.x - width - 8;
       }
-    }, 200);
+      const top = Math.min(position.y + 8, $(window).height() - balloon.outerHeight() - 12);
+      balloon.offset({ left: Math.max(0, left), top: Math.max(0, top) });
+    }, Cesium.ScreenSpaceEventType.LEFT_CLICK);
   }
 
   function geocode() {

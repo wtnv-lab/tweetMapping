@@ -19,6 +19,12 @@ const viewport = chiba ? { width: 420, height: 722 }
   : mobile ? { width: 390, height: 820 } : { width: 1280, height: 720 };
 const origin = "http://localhost";
 
+// Match Cesium 1.138's czm_nearFarScalar interpolation in the billboard shader.
+function atDistance({ near, nearValue, far, farValue }, meters) {
+  const t = (meters ** 2 - near ** 2) / (far ** 2 - near ** 2);
+  return nearValue + (farValue - nearValue) * Math.max(0, Math.min(1, t)) ** 0.2;
+}
+
 async function run(browser) {
   const page = await browser.newPage({
     viewport,
@@ -79,7 +85,10 @@ async function run(browser) {
         const readyLabels = [];
         const labelHeights = new Set();
         const displayHeights = new Set();
-        let scaledLabels = 0;
+        let labelScale;
+        let fade;
+        let iconCenter;
+        let inconsistentCurves = 0;
         let displacedOrDimmed = 0;
         let textureBytes = 0;
         let ready = true;
@@ -97,16 +106,26 @@ async function run(browser) {
           for (let j = 0; j < collection.length; j++) {
             const item = collection.get(j);
             if (item.show) {
+              if (i === 0 && !icons.length) {
+                fade = item.translucencyByDistance;
+                iconCenter = item.computeScreenSpacePosition(scene);
+              }
+              if (!Cesium.NearFarScalar.equals(fade, item.translucencyByDistance)) {
+                inconsistentCurves++;
+              }
               if (i === 0) {
                 icons.push(item.id);
               } else {
+                if (!labels.length) labelScale = item.scaleByDistance;
+                if (!Cesium.NearFarScalar.equals(labelScale, item.scaleByDistance)) {
+                  inconsistentCurves++;
+                }
                 labels.push(item.id);
                 if (item.ready) {
                   readyLabels.push(item.id);
                 }
                 labelHeights.add(item.height);
                 displayHeights.add(item.height * item.scale);
-                if (item.scaleByDistance) scaledLabels++;
                 if (item.pixelOffset.x !== 18 || item.pixelOffset.y !== 0 ||
                     item.horizontalOrigin !== Cesium.HorizontalOrigin.LEFT || item.color?.alpha !== 1) {
                   displacedOrDimmed++;
@@ -116,7 +135,7 @@ async function run(browser) {
           }
         }
         return {
-          icons, labels, ready, readyLabels, scaledLabels, displacedOrDimmed,
+          icons, labels, ready, readyLabels, labelScale, fade, iconCenter, inconsistentCurves, displacedOrDimmed,
           labelMiB: Math.round(textureBytes / 1048576),
           labelHeights: [...labelHeights],
           displayHeights: [...displayHeights],
@@ -144,7 +163,9 @@ async function run(browser) {
   }, chiba);
   await page.goto(origin + "/index.html");
   let normalSize;
-  const check = async (name, count, detail = false, intermediate = false) => {
+  let scaleCurve;
+  let fadeCurve;
+  const check = async (name, count, detail = false) => {
     const expectedHeight = detail ? (hidpi ? 32 : 24) : 16;
     const expectedScale = detail && hidpi ? 2 : 1;
     await page.waitForFunction(({ count, height, scale, compare }) => {
@@ -157,6 +178,7 @@ async function run(browser) {
     }, { count, height: expectedHeight, scale: expectedScale, compare: !!main }, { timeout: 10000 });
     const map = await page.evaluate(() => ({
       ...readMap(),
+      filtering: !!document.getElementById("searchQuery").value,
       elapsed: Math.round(performance.now() - started),
     }));
     const { icons, labels, labelMiB, elapsed, labelHeights, scale } = map;
@@ -164,10 +186,23 @@ async function run(browser) {
     assert.equal(new Set(icons).size, count, name);
     if (!main) {
       assert.equal(map.displacedOrDimmed, 0, name + ": uniform label placement and opacity");
-      assert.equal(map.scaledLabels, intermediate ? 0 : count, name + ": distance scaling");
-      if (intermediate) {
-        assert.ok(Math.abs(map.displayHeights[0] * 12 / 16 - 14.67) < 0.01, "11pt text");
+      assert.equal(map.inconsistentCurves, 0, name + ": uniform distance curves");
+      if (!scaleCurve) {
+        scaleCurve = map.labelScale;
+        fadeCurve = map.fade;
+        const size = (meters) => map.displayHeights[0] * 12 / 16 * atDistance(scaleCurve, meters);
+        const opacity = (meters) => atDistance(fadeCurve, meters);
+        assert.ok(Math.abs(size(25000) - 15) < 0.5, "mid-range text size");
+        for (const boundary of [8200, 100000]) {
+          assert.ok(Math.abs(size(boundary - 10) - size(boundary + 10)) < 0.05, "no size jump");
+          assert.ok(Math.abs(opacity(boundary - 10) - opacity(boundary + 10)) < 0.001, "no opacity jump");
+        }
+        for (const value of [size, opacity]) {
+          assert.ok(value(2000) > value(25000) && value(25000) > value(100000) && value(100000) > value(1000000));
+        }
       }
+      assert.deepEqual(map.labelScale, scaleCurve, name + ": unchanged scale curve");
+      assert.deepEqual(map.fade, map.filtering ? undefined : fadeCurve, name + ": distance fade except in search");
       assert.equal(map.imageRendering, "auto", name);
       normalSize ??= map.displayHeights[0];
       assert.deepEqual(map.displayHeights, [normalSize], name);
@@ -175,21 +210,34 @@ async function run(browser) {
     console.log(name, { count, labelMiB, labelHeights, scale, ...(name === "Tokyo" && { readyMs: elapsed }) });
     return icons;
   };
+  const checkPicking = async () => {
+    const { x, y } = await page.evaluate(() => readMap().iconCenter);
+    const balloon = page.locator("#tweetMessage");
+    const press = (dx, dy) => mobile ? page.touchscreen.tap(x + dx, y + dy) : page.mouse.click(x + dx, y + dy);
+    for (const [dx, dy] of [[mobile ? -18 : -12, 0], [45, mobile ? -16 : -12]]) {
+      await press(dx, dy);
+      await balloon.filter({ hasText: "食品のみ営業" }).waitFor({ state: "visible", timeout: 2000 });
+      await press(-45, -30);
+      await balloon.waitFor({ state: "hidden", timeout: 2000 });
+    }
+    console.log(mobile ? "Tap" : "Click", "icon margin, label margin, empty space OK");
+  };
   if (chiba) {
-    const ids = await check("Chiba", 167, false, true);
+    const ids = await check("Chiba", 167);
     if (screenshot) {
       await page.screenshot({ path: screenshot.slice("--screenshot=".length) });
     }
     await page.fill("#searchQuery", "食品のみ営業");
     await page.evaluate(() => textSearch());
-    assert.deepEqual(await check("Single match", 1, false, true), ["geoTweetTextOnly-5736"]);
+    assert.deepEqual(await check("Single match", 1), ["geoTweetTextOnly-5736"]);
+    if (!main) await checkPicking();
     await page.fill("#searchQuery", "");
     await page.evaluate(() => textSearch());
-    assert.deepEqual(await check("Chiba after clearing", 167, false, true), ids);
+    assert.deepEqual(await check("Chiba after clearing", 167), ids);
     assert.deepEqual(errors, []);
     return;
   }
-  const tokyo = await check("Tokyo", mobile ? 2861 : 3041, false, true);
+  const tokyo = await check("Tokyo", mobile ? 2861 : 3041);
   await page.evaluate(() => {
     watchLabels();
     atRange(2000);
@@ -236,7 +284,12 @@ async function run(browser) {
   await page.evaluate(() => textSearch());
   assert.deepEqual(await check("Cleared", near.length, true), near);
   await page.evaluate(() => atTokyo());
-  assert.deepEqual(await check("Back to Tokyo", tokyo.length, false, true), tokyo);
+  assert.deepEqual(await check("Back to Tokyo", tokyo.length), tokyo);
+  if (!main) {
+    await page.evaluate(() => atRange(2000, 140.11218309, 35.80187349, -90));
+    assert.deepEqual(await check("Isolated", 1, true), ["geoTweetTextOnly-5736"]);
+    await checkPicking();
+  }
   assert.deepEqual(errors, []);
   console.log("JSON requests", requests.length);
 }
