@@ -67,7 +67,6 @@
   const tweetIconImageByName = new Map();
   const tweetIconLoadPromiseByName = new Map();
   const tweetLabelPages = [];
-  const mobileTweets = [];
   let labelSheetId = 0;
   let tileZoom = 9;
   let initialTilesReady = false;
@@ -78,7 +77,6 @@
   let tweetsDirty = true;
   let detailDensity = 1;
   let detailPending = false;
-  let labelGrid;
   let imageFramesLeft = 0;
   let lastWidth = 0;
   let lastHeight = 0;
@@ -98,20 +96,9 @@
   const lastViewProjection = new Cesium.Matrix4();
   const translucencyByDistance = new Cesium.NearFarScalar(500.0, 1.0, 3000000, 0.0);
   const iconSize = 16;
+  const labelPixelOffset = new Cesium.Cartesian2(18.0, 0);
   const labelScaleByDistance = new Cesium.NearFarScalar(0.0, 1.4, 7500, 0.7);
-  const normalLabel = {
-    pixelOffset: new Cesium.Cartesian2(18, 0),
-    horizontalOrigin: Cesium.HorizontalOrigin.LEFT,
-    scaleByDistance: labelScaleByDistance,
-  };
-  const mobilePlacements = [
-    { pixelOffset: new Cesium.Cartesian2(12, 0), horizontalOrigin: Cesium.HorizontalOrigin.LEFT },
-    { pixelOffset: new Cesium.Cartesian2(-12, 0), horizontalOrigin: Cesium.HorizontalOrigin.RIGHT },
-    { pixelOffset: new Cesium.Cartesian2(0, -22), horizontalOrigin: Cesium.HorizontalOrigin.CENTER },
-    { pixelOffset: new Cesium.Cartesian2(0, 22), horizontalOrigin: Cesium.HorizontalOrigin.CENTER },
-  ];
-  const backgroundPlacement = mobilePlacements[0];
-  const mobileReadingHeightMeters = 100000;
+  const readingHeightMeters = 100000;
   const labelSliceText = isSmartphone ? 10 : 20;
   const labelFontPx = 12;
   const labelRowHeight = 16;
@@ -120,7 +107,6 @@
   const labelScale = (11 * 96 / 72) / labelFontPx;
   const batchSize = 320;
   const detailLimit = isSmartphone ? 240 : 320;
-  const detailStartLimit = Math.floor(detailLimit * 0.8);
   // Limit extra framebuffer work (including the background) on large displays.
   const detailPixelBudget = isSmartphone ? 1400000 : 4200000;
   const maxIdleLabelPages = isSmartphone ? 2 : 4;
@@ -396,192 +382,16 @@
 
   // The viewer is 3D-only. Test clip coordinates directly using one matrix for
   // the whole frame, including the same screen margin as the original culling.
-  function onScreen(tweet, limitX, limitY, layout) {
+  function onScreen(position, limitX, limitY) {
     const m = viewProjection;
-    const { x, y, z } = tweet.position;
+    const { x, y, z } = position;
     const w = m[3] * x + m[7] * y + m[11] * z + m[15];
-    const clipX = m[0] * x + m[4] * y + m[8] * z + m[12];
-    const clipY = m[1] * x + m[5] * y + m[9] * z + m[13];
-    if (
-      w <= 0 || Math.abs(clipX) > limitX * w || Math.abs(clipY) > limitY * w ||
-      m[2] * x + m[6] * y + m[10] * z + m[14] < 0
-    ) {
-      return false;
-    }
-    if (layout) {
-      tweet.screenX = (1 + clipX / w) * lastWidth / 2;
-      tweet.screenY = (1 - clipY / w) * lastHeight / 2;
-    }
-    return true;
-  }
-
-  function measureCaption(tweet) {
-    if (tweet.captionWidth === undefined) {
-      tweet.caption = tweet.text.length > labelSliceText ? tweet.text.slice(0, labelSliceText) + "..." : tweet.text;
-      tweet.captionWidth = textMeasure.measureText(tweet.caption).width + 4;
-    }
-    return tweet.captionWidth;
-  }
-
-  // A reusable 4 CSS-pixel grid bounds the work even when thousands of pins overlap.
-  function createLabelGrid(width, height) {
-    const cell = 4;
-    const columns = Math.ceil(width / cell);
-    const rows = Math.ceil(height / cell);
-    const taken = new Uint8Array(columns * rows);
-    // Estimate overlap on a coarser grid, including captions that enter from the left.
-    const bandWidth = 32;
-    const bandHeight = Math.ceil(labelFontPx * labelScale);
-    const bands = Math.ceil(width / bandWidth);
-    const counts = new Uint16Array(bands * Math.ceil(height / bandHeight));
-    // Bound the combined brightness of many overlapping lines without hiding any.
-    const softColors = Array.from({ length: 128 }, (_, i) =>
-      Cesium.Color.WHITE.withAlpha(0.75 / (1 + i / 2.5))
+    return (
+      w > 0 &&
+      Math.abs(m[0] * x + m[4] * y + m[8] * z + m[12]) <= limitX * w &&
+      Math.abs(m[1] * x + m[5] * y + m[9] * z + m[13]) <= limitY * w &&
+      m[2] * x + m[6] * y + m[10] * z + m[14] >= 0
     );
-    const controls = Array.from(
-      document.querySelectorAll(".functions, .general-button, .cesium-widget-credits"),
-      (element) => element.getBoundingClientRect()
-    );
-    const remaining = [];
-    const background = [];
-    const halfHeight = Math.ceil(labelRowHeight * labelScale / 2);
-
-    function captionOverlap(tweet, count) {
-      const left = tweet.screenX + backgroundPlacement.pixelOffset.x;
-      const right = left + tweet.displayWidth;
-      const x0 = Math.max(0, Math.floor(left / bandWidth));
-      const x1 = Math.min(bands, Math.ceil(right / bandWidth));
-      const y0 = Math.max(0, Math.floor((tweet.screenY - bandHeight / 2) / bandHeight));
-      const y1 = Math.ceil(Math.min(height, tweet.screenY + bandHeight / 2) / bandHeight);
-      let peak = 0;
-      for (let y = y0; y < y1; y++) {
-        for (let i = y * bands + x0; i < y * bands + x1; i++) {
-          if (count) {
-            counts[i]++;
-          } else {
-            peak = Math.max(peak, counts[i]);
-          }
-        }
-      }
-      return peak;
-    }
-
-    function reserve(left, top, right, bottom, check = false) {
-      const x0 = Math.max(0, Math.floor(left / cell));
-      const x1 = Math.min(columns, Math.ceil(right / cell));
-      const y0 = Math.max(0, Math.floor(top / cell));
-      const y1 = Math.min(rows, Math.ceil(bottom / cell));
-      if (x0 >= x1 || y0 >= y1) {
-        return false;
-      }
-      if (check) {
-        for (let y = y0; y < y1; y++) {
-          for (let x = x0; x < x1; x++) {
-            if (taken[y * columns + x]) {
-              return false;
-            }
-          }
-        }
-      }
-      for (let y = y0; y < y1; y++) {
-        taken.fill(1, y * columns + x0, y * columns + x1);
-      }
-      return true;
-    }
-
-    function fits(tweet, placement) {
-      const w = tweet.displayWidth;
-      const offset = placement.pixelOffset;
-      let x = tweet.screenX + offset.x;
-      if (placement.horizontalOrigin === Cesium.HorizontalOrigin.RIGHT) {
-        x -= w;
-      } else if (placement.horizontalOrigin === Cesium.HorizontalOrigin.CENTER) {
-        x -= w / 2;
-      }
-      const y = tweet.screenY + offset.y;
-      if (x < 2 || x + w > width - 2 || y < halfHeight || y > height - halfHeight ||
-          !reserve(x, y - halfHeight, x + w, y + halfHeight, true)) {
-        return false;
-      }
-      tweet.labelLeft = x;
-      tweet.labelY = y;
-      return true;
-    }
-
-    return function placeLabels(tweets) {
-      taken.fill(0);
-      for (const rect of controls) {
-        reserve(rect.left, rect.top, rect.right, rect.bottom);
-      }
-      const radius = iconSize / 2;
-      for (const { screenX: x, screenY: y } of tweets) {
-        reserve(x - radius, y - radius, x + radius, y + radius);
-      }
-      // Keep placements that still fit before filling the gaps with new labels.
-      remaining.length = 0;
-      background.length = 0;
-      counts.fill(0);
-      for (const tweet of tweets) {
-        tweet.displayWidth = Math.ceil(measureCaption(tweet)) * labelScale;
-        if (tweet.screenX < 0 || tweet.screenX > width || tweet.screenY < 0 || tweet.screenY > height) {
-          background.push(tweet);
-          continue;
-        }
-        if (!tweet.placement || tweet.placement === normalLabel || !fits(tweet, tweet.placement)) {
-          remaining.push(tweet);
-        }
-      }
-      for (const tweet of remaining) {
-        let placement = null;
-        for (const option of mobilePlacements) {
-          if (fits(tweet, option)) {
-            placement = option;
-            break;
-          }
-        }
-        if (placement) {
-          setPlacement(tweet, placement);
-        } else {
-          background.push(tweet);
-        }
-      }
-      for (const tweet of background) {
-        captionOverlap(tweet, true);
-      }
-      for (const tweet of background) {
-        const overlap = captionOverlap(tweet, false);
-        // Zero means the caption is in the culling margin, outside the screen.
-        tweet.wantsDetail = overlap > 0 && overlap <= 3;
-        setPlacement(tweet, null, softColors[Math.max(0, Math.min(overlap, softColors.length) - 1)]);
-      }
-      return background;
-    };
-  }
-
-  function setPlacement(tweet, placement, color = Cesium.Color.WHITE) {
-    if (tweet.labelColor !== color) {
-      tweet.labelColor = color;
-      if (tweet.label) {
-        tweet.label.color = color;
-      }
-      if (tweet.detail) {
-        tweet.detail.color = color;
-      }
-    }
-    if (tweet.placement === placement) {
-      return;
-    }
-    tweet.placement = placement;
-    // Unplaced captions keep the same size and offset as right-hand foreground text.
-    const style = placement || backgroundPlacement;
-    for (const label of [tweet.label, tweet.detail]) {
-      if (!label) {
-        continue;
-      }
-      label.horizontalOrigin = style.horizontalOrigin;
-      label.pixelOffset = style.pixelOffset;
-      label.scaleByDistance = style.scaleByDistance;
-    }
   }
 
   function updateVisibleTweets() {
@@ -603,9 +413,6 @@
     }
     lastPixelRatio = pixelRatio;
     if (viewChanged) {
-      if (width !== lastWidth || height !== lastHeight) {
-        labelGrid = null;
-      }
       lastWidth = width;
       lastHeight = height;
       Cesium.Matrix4.clone(viewProjection, lastViewProjection);
@@ -618,11 +425,10 @@
     const newTweets = [];
     const altitude = camera.positionCartographic.height;
     const near = altitude < labelScaleByDistance.far + tweetMaxHeight;
-    const layout = isSmartphone && !near && altitude < mobileReadingHeightMeters;
-    mobileTweets.length = 0;
+    // Keep the full 11pt size at intermediate zoom on both desktop and mobile.
+    const scaleByDistance = !near && altitude < readingHeightMeters ? undefined : labelScaleByDistance;
     const detailCandidates = [];
     let waiting = false;
-    let addedIcons = false;
     for (const page of tweetLabelPages) {
       page.visible = false;
     }
@@ -636,62 +442,30 @@
       }
       tile.wasVisible = tile.visible;
       for (const tweet of tile.tweets) {
-        const visible = tile.visible && tweet.matches && onScreen(tweet, limitX, limitY, layout);
-        if (tweet.billboard && tweet.billboard.show !== visible) {
-          tweet.billboard.show = visible;
+        const visible = tile.visible && tweet.matches && onScreen(tweet.position, limitX, limitY);
+        if (near && visible && detailCandidates.length <= detailLimit) {
+          detailCandidates.push(tweet);
         }
-        if (!visible) {
-          if (tweet.label) {
-            tweet.label.show = false;
+        if (!tweet.label) {
+          if (visible && newTweets.length < batchSize) {
+            newTweets.push(tweet);
+          } else if (visible) {
+            tweetsDirty = true;
           }
           continue;
         }
-        if (layout) {
-          if (!tweet.billboard) {
-            tweet.billboard = addTweetIcon(tweet, tweetOptions(tweet));
-            addedIcons = true;
-          }
-          mobileTweets.push(tweet);
-        } else {
-          setPlacement(tweet, normalLabel);
-          collectLabel(tweet, near);
+        if (tweet.billboard.show !== visible) {
+          tweet.billboard.show = visible;
+          tweet.label.show = visible;
         }
-      }
-    }
-    if (layout) {
-      if (!labelGrid) {
-        labelGrid = createLabelGrid(width, height);
-      }
-      const background = labelGrid(mobileTweets);
-      for (const tweet of mobileTweets) {
-        if (tweet.placement) {
-          collectLabel(tweet, true);
+        if (visible) {
+          tweet.label.scaleByDistance = scaleByDistance;
+          tweet.page.visible = true;
         }
-      }
-      // Spend only the remaining detail budget on lightly overlapping captions.
-      for (const tweet of background) {
-        collectLabel(tweet, tweet.wantsDetail && detailCandidates.length < detailStartLimit);
-      }
-    }
-
-    function collectLabel(tweet, detail) {
-      tweet.wantsDetail = detail;
-      if (detail && detailCandidates.length <= detailLimit) {
-        detailCandidates.push(tweet);
-      }
-      if (tweet.label) {
-        tweet.label.show = !detail || !tweet.detail || !tweet.detail.ready;
-        tweet.page.visible = true;
-      } else if (newTweets.length < batchSize) {
-        newTweets.push(tweet);
-      } else {
-        tweetsDirty = true;
       }
     }
     if (newTweets.length) {
-      addLabelSheet(newTweets);
-    } else if (addedIcons) {
-      requestImageFrames();
+      addLabelSheet(newTweets, 1, scaleByDistance);
     }
     updateDetailLabels(detailCandidates, waiting || tweetsDirty);
     updateLabelPages();
@@ -702,7 +476,7 @@
     // Leave some headroom before switching back to avoid resizing on every small pan.
     const detailedView = candidates.length > 0 && (detailDensity > 1
       ? candidates.length <= detailLimit
-      : !loading && candidates.length <= detailStartLimit);
+      : !loading && candidates.length <= detailLimit * 0.8);
     const maxScale = Math.sqrt(detailPixelBudget / (lastWidth * lastHeight));
     const scale = detailedView ? Math.max(1, Math.min(lastPixelRatio, 2, maxScale)) : 1;
     if (viewer.resolutionScale !== scale) {
@@ -724,7 +498,7 @@
     if (!loading) {
       const missing = candidates.filter((tweet) => !tweet.detail);
       if (missing.length) {
-        addLabelSheet(missing, density);
+        addLabelSheet(missing, density, labelScaleByDistance);
       }
     }
 
@@ -734,9 +508,9 @@
         continue;
       }
       for (const tweet of page.tweets) {
-        const wanted = tweet.billboard.show && tweet.wantsDetail;
-        tweet.detail.show = wanted && tweet.detail.ready;
-        if (wanted) {
+        tweet.detail.show = tweet.billboard.show && tweet.detail.ready;
+        if (tweet.billboard.show) {
+          tweet.label.show = !tweet.detail.show;
           page.visible = true;
           detailPending = detailPending || !tweet.detail.ready;
         }
@@ -857,15 +631,6 @@
     return promise;
   }
 
-  function tweetOptions(tweet) {
-    return {
-      id: tweet.id,
-      position: tweet.position,
-      disableDepthTestDistance: Number.POSITIVE_INFINITY,
-      translucencyByDistance: searchQuery ? undefined : translucencyByDistance,
-    };
-  }
-
   function addTweetIcon(tweet, options) {
     const fileName = tweet.img || "twitter.png";
     const billboard = tweetBillboards.add({ ...options, width: iconSize, height: iconSize });
@@ -923,25 +688,24 @@
   }
 
   // Store one billboard per line, sharing a single canvas upload across the batch.
-  function addLabelSheet(tweets, density = 1) {
+  function addLabelSheet(tweets, density, scaleByDistance) {
     const rowHeight = labelRowHeight * density;
-    // Fit two mobile batches per atlas when zooming out from a decluttered view.
-    const maxHeight = isSmartphone && density === 1 ? sheetSize / 2 : sheetSize;
     let x = 0;
     let y = 0;
     let width = 0;
     const lines = [];
     for (const tweet of tweets) {
-      const lineWidth = Math.ceil(measureCaption(tweet) * density);
+      const text = tweet.text.length > labelSliceText ? tweet.text.slice(0, labelSliceText) + "..." : tweet.text;
+      const lineWidth = Math.ceil((textMeasure.measureText(text).width + 4) * density);
       if (x + lineWidth > sheetSize) {
         x = 0;
         y += rowHeight;
       }
-      if (y + rowHeight > maxHeight) {
+      if (y + rowHeight > sheetSize) {
         tweetsDirty = true;
         break;
       }
-      lines.push({ tweet, text: tweet.caption, x, y, width: lineWidth });
+      lines.push({ tweet, text, x, y, width: lineWidth });
       x += lineWidth;
       width = Math.max(width, x);
     }
@@ -954,16 +718,8 @@
     ctx.font = textMeasure.font;
     ctx.textBaseline = "middle";
     ctx.fillStyle = "white";
-    ctx.lineJoin = "round";
-    ctx.lineWidth = 1.5;
-    ctx.strokeStyle = "rgba(0, 0, 0, 0.85)";
     for (const line of lines) {
-      const left = line.x / density + 2;
-      const middle = line.y / density + labelRowHeight / 2;
-      if (isSmartphone && density > 1) {
-        ctx.strokeText(line.text, left, middle);
-      }
-      ctx.fillText(line.text, left, middle);
+      ctx.fillText(line.text, line.x / density + 2, line.y / density + labelRowHeight / 2);
     }
 
     // Start a new collection before Cesium has to repack an entire full atlas.
@@ -981,13 +737,18 @@
     const sheetId = "tweets-" + labelSheetId++;
     for (const line of lines) {
       const tweet = line.tweet;
-      const options = tweetOptions(tweet);
+      const options = {
+        id: tweet.id,
+        position: tweet.position,
+        disableDepthTestDistance: Number.POSITIVE_INFINITY,
+        translucencyByDistance: searchQuery ? undefined : translucencyByDistance,
+      };
       const label = page.labels.add({
         ...options,
-        ...(tweet.placement || backgroundPlacement),
-        color: tweet.labelColor,
-        show: density === 1 && (!tweet.wantsDetail || !tweet.detail || !tweet.detail.ready),
+        horizontalOrigin: Cesium.HorizontalOrigin.LEFT,
+        pixelOffset: labelPixelOffset,
         scale: labelScale / density,
+        scaleByDistance,
       });
       if (line === lines[0]) {
         label.setImage(sheetId, sheet);
@@ -1118,27 +879,6 @@
     descriptionBalloon();
   }
 
-  // Faint glyphs are pickable in Cesium. Prefer the visible caption or closest
-  // icon underneath, using the same screen coordinates as the mobile layout.
-  function pickMobileTweet({ x, y }) {
-    let nearest;
-    let distanceSquared = Infinity;
-    for (const tweet of mobileTweets) {
-      if (tweet.placement && x >= tweet.labelLeft && x <= tweet.labelLeft + tweet.displayWidth &&
-          Math.abs(y - tweet.labelY) <= labelRowHeight * labelScale / 2) {
-        return tweet;
-      }
-      const dx = x - tweet.screenX;
-      const dy = y - tweet.screenY;
-      if (Math.abs(dx) <= iconSize / 2 && Math.abs(dy) <= iconSize / 2 &&
-          dx * dx + dy * dy < distanceSquared) {
-        nearest = tweet;
-        distanceSquared = dx * dx + dy * dy;
-      }
-    }
-    return nearest;
-  }
-
   function descriptionBalloon() {
     $(".functions,.general-button").click(function () {
       $(tweetMessageDiv).hide();
@@ -1152,10 +892,7 @@
       const cameraPosRadians = viewer.camera.positionCartographic;
       const cameraPosLongitude = Cesium.Math.toDegrees(cameraPosRadians.longitude);
 
-      const mobileTweet = pickMobileTweet(movement.position);
-      const pickedObject = mobileTweet
-        ? { id: mobileTweet.id, primitive: mobileTweet.billboard }
-        : viewer.scene.pick(movement.position);
+      const pickedObject = viewer.scene.pick(movement.position);
       if (!pickedObject) {
         $(tweetMessageDiv).hide();
         return;
@@ -1417,10 +1154,8 @@
         tweet.matches = tweet.text.includes(searchQuery);
         if (tweet.matches) {
           const fade = searchQuery ? undefined : translucencyByDistance;
-          if (tweet.billboard) {
-            tweet.billboard.translucencyByDistance = fade;
-          }
           if (tweet.label) {
+            tweet.billboard.translucencyByDistance = fade;
             tweet.label.translucencyByDistance = fade;
           }
           if (tweet.detail) {
